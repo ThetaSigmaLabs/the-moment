@@ -57,11 +57,19 @@ class TheMomentPlugin(
     octoprint.plugin.AssetPlugin,
     octoprint.plugin.SimpleApiPlugin,
 ):
+    # Used when a spool's real diameter/density can't be determined (no Spoolman
+    # plugin configured, spool_id unknown, or the lookup request fails).
+    _FALLBACK_DIAMETER_MM = 1.75
+    _FALLBACK_DENSITY_G_CM3 = 1.24
+    _SPOOL_MATERIAL_CACHE_TTL_SEC = 300
+
     def __init__(self):
         self._logger = logging.getLogger(__name__)
         # Persists across prints — updated by plugin_spoolmanager_spool_selected events.
         # Fallback when neither SpoolManager nor Spoolman plugin exposes a direct API.
         self._spool_cache: dict[int, int] = {}
+        # spool_id -> (diameter_mm, density_g_cm3, fetched_at); see _get_spool_material().
+        self._spool_material_cache: dict[int, tuple[float, float, datetime.datetime]] = {}
         # Set in _send() after a print record is created; used by the Spoolman usage
         # commit event handler to patch filament data onto the record.
         self._pending_print_id: int | None = None
@@ -288,6 +296,49 @@ class TheMomentPlugin(
             return dict(self._spool_cache)
         return spools
 
+    def _get_spool_material(self, spool_id: int) -> tuple[float, float]:
+        """Return (diameter_mm, density_g_cm3) for a spool, read from Spoolman.
+
+        Falls back to 1.75mm/1.24 g/cm3 (PLA-on-1.75mm defaults) when the
+        Spoolman plugin isn't configured, the spool can't be found, or the
+        lookup fails for any reason — so a Spoolman hiccup degrades to the old
+        behavior instead of blocking the print record entirely.
+        """
+        if not spool_id:
+            return self._FALLBACK_DIAMETER_MM, self._FALLBACK_DENSITY_G_CM3
+
+        cached = self._spool_material_cache.get(spool_id)
+        if cached is not None:
+            diameter, density, fetched_at = cached
+            age = (datetime.datetime.utcnow() - fetched_at).total_seconds()
+            if age < self._SPOOL_MATERIAL_CACHE_TTL_SEC:
+                return diameter, density
+
+        spoolman_url = (
+            self._settings.global_get(["plugins", "Spoolman", "spoolmanUrl"]) or ""
+        ).rstrip("/")
+        if not spoolman_url:
+            return self._FALLBACK_DIAMETER_MM, self._FALLBACK_DENSITY_G_CM3
+
+        try:
+            resp = requests.get(
+                "{}/api/v1/spool/{}".format(spoolman_url, spool_id), timeout=5
+            )
+            resp.raise_for_status()
+            filament = resp.json().get("filament") or {}
+            diameter = float(filament.get("diameter") or self._FALLBACK_DIAMETER_MM)
+            density = float(filament.get("density") or self._FALLBACK_DENSITY_G_CM3)
+        except Exception as exc:
+            self._logger.warning(
+                "Could not look up diameter/density for spool %s from Spoolman "
+                "(%s) — falling back to %smm/%sg/cm3 for this record",
+                spool_id, exc, self._FALLBACK_DIAMETER_MM, self._FALLBACK_DENSITY_G_CM3,
+            )
+            return self._FALLBACK_DIAMETER_MM, self._FALLBACK_DENSITY_G_CM3
+
+        self._spool_material_cache[spool_id] = (diameter, density, datetime.datetime.utcnow())
+        return diameter, density
+
     def _get_filament_position_mm(self) -> dict[int, float]:
         """Return {tool_index: filament_used_mm} from OctoPrint's current job data."""
         result: dict[int, float] = {}
@@ -337,7 +388,9 @@ class TheMomentPlugin(
         1 = first manual swap, …).  Multi-toolhead prints use distinct tool_index
         values, all with change_number=0.
 
-        mm → grams uses 1.75 mm diameter, 1.24 g/cm³ (PLA default).
+        mm → grams uses each spool's real diameter/density from Spoolman (see
+        _get_spool_material()), falling back to 1.75 mm / 1.24 g/cm³ (PLA
+        default) when that can't be determined.
         """
         self._close_open_segments(final_mm_per_tool)
 
@@ -358,13 +411,12 @@ class TheMomentPlugin(
             else:
                 runs.append([spool, used])
 
-        radius_cm = 0.175 / 2
-        cross_section = math.pi * radius_cm ** 2
-        density = 1.24
-
         entries = []
         for tool_idx in sorted(tool_runs.keys()):
             for change_number, (spool_id, used_mm) in enumerate(tool_runs[tool_idx]):
+                diameter_mm, density = self._get_spool_material(spool_id)
+                radius_cm = (diameter_mm / 10.0) / 2
+                cross_section = math.pi * radius_cm ** 2
                 used_cm = used_mm / 10.0
                 grams = used_cm * cross_section * density
                 entries.append(dict(
@@ -905,9 +957,10 @@ class TheMomentPlugin(
     def _patch_filament_usage(self, url: str, api_key: str, print_id: int,
                                tool_idx: int, spoolman_id: int, extrusion_mm: float):
         """POST filament usage to /api/prints/:id/filament after a Spoolman commit event."""
-        radius_cm = 0.175 / 2
+        diameter_mm, density = self._get_spool_material(spoolman_id)
+        radius_cm = (diameter_mm / 10.0) / 2
         cross_section = math.pi * radius_cm ** 2
-        grams = round((extrusion_mm / 10.0) * cross_section * 1.24, 3)
+        grams = round((extrusion_mm / 10.0) * cross_section * density, 3)
 
         endpoint = "{}/api/prints/{}/filament".format(url, print_id)
         headers = {"Content-Type": "application/json"}

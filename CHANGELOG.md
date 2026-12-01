@@ -5,6 +5,12 @@ All notable changes to The Moment will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- OctoPrint plugin: filament weight is now computed from each spool's real diameter and density, looked up from Spoolman (`GET /api/v1/spool/{id}`, cached for 5 minutes), instead of a hardcoded 1.75mm/1.24 g/cm³ (PLA-on-1.75mm) assumption. Affected every print on a spool with any other diameter or density — e.g. a 2.85mm spool was undercounted by a factor of `(1.75/2.85)² ≈ 0.377`. Falls back to the old 1.75mm/1.24 g/cm³ defaults when Spoolman isn't configured or the lookup fails, so a Spoolman hiccup degrades gracefully instead of blocking the print record.
+
 ## [v1.2.1] - 2026-09-22
 
 ### Fixed
