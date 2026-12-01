@@ -82,10 +82,11 @@ from octoprint_the_moment import TheMomentPlugin  # noqa: E402 (after stubs)
 # ---------------------------------------------------------------------------
 
 def _make_plugin(url="http://moment:5000", api_key="", printer_id="test-printer",
-                 debug_mode=False):
+                 debug_mode=False, spoolman_url=""):
     """Return a TheMomentPlugin with settings and logger stubbed out."""
     plugin = TheMomentPlugin.__new__(TheMomentPlugin)
     plugin._logger = MagicMock()
+    plugin._spool_material_cache = {}
 
     settings = MagicMock()
     settings.get = lambda keys, **_: {
@@ -94,6 +95,9 @@ def _make_plugin(url="http://moment:5000", api_key="", printer_id="test-printer"
         "printer_id": printer_id,
     }.get(keys[-1], "")
     settings.get_boolean = lambda keys, **_: debug_mode if keys[-1] == "debug_mode" else False
+    settings.global_get = lambda keys, **_: (
+        spoolman_url if keys == ["plugins", "Spoolman", "spoolmanUrl"] else None
+    )
     plugin._settings = settings
 
     plugin._reset_state()
@@ -262,6 +266,93 @@ class TestApiCommands(unittest.TestCase):
         plugin = _make_plugin(url="")
         result = plugin.on_api_command("test_connection", {})
         assert result["success"] is False  # url not configured
+
+
+# ---------------------------------------------------------------------------
+# _get_spool_material / filament weight calculation
+#
+# Regression tests for the bug where grams were always computed with a
+# hardcoded 1.75mm/1.24 g/cm3 (PLA-on-1.75mm) assumption regardless of the
+# spool's actual diameter/density in Spoolman.
+# ---------------------------------------------------------------------------
+
+class TestGetSpoolMaterial(unittest.TestCase):
+    def test_no_spool_id_returns_fallback(self):
+        plugin = _make_plugin(spoolman_url="http://spoolman:7912")
+        assert plugin._get_spool_material(0) == (1.75, 1.24)
+
+    def test_no_spoolman_url_returns_fallback(self):
+        plugin = _make_plugin(spoolman_url="")
+        with patch("octoprint_the_moment.requests.get") as mock_get:
+            result = plugin._get_spool_material(17)
+        mock_get.assert_not_called()
+        assert result == (1.75, 1.24)
+
+    def test_successful_lookup_returns_real_values(self):
+        plugin = _make_plugin(spoolman_url="http://spoolman:7912")
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"filament": {"diameter": 2.85, "density": 1.27}}
+        with patch("octoprint_the_moment.requests.get", return_value=mock_resp) as mock_get:
+            result = plugin._get_spool_material(17)
+        mock_get.assert_called_once_with("http://spoolman:7912/api/v1/spool/17", timeout=5)
+        assert result == (2.85, 1.27)
+
+    def test_lookup_failure_falls_back(self):
+        plugin = _make_plugin(spoolman_url="http://spoolman:7912")
+        with patch("octoprint_the_moment.requests.get", side_effect=RuntimeError("boom")):
+            result = plugin._get_spool_material(17)
+        assert result == (1.75, 1.24)
+        plugin._logger.warning.assert_called()
+
+    def test_result_is_cached(self):
+        plugin = _make_plugin(spoolman_url="http://spoolman:7912")
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"filament": {"diameter": 2.85, "density": 1.27}}
+        with patch("octoprint_the_moment.requests.get", return_value=mock_resp) as mock_get:
+            first = plugin._get_spool_material(17)
+            second = plugin._get_spool_material(17)
+        assert first == second == (2.85, 1.27)
+        mock_get.assert_called_once()  # second call served from cache
+
+
+class TestBuildFilamentPayload(unittest.TestCase):
+    def test_uses_spools_real_diameter_and_density(self):
+        plugin = _make_plugin()
+        plugin._open_new_segments({0: 0.0}, {0: 17})
+        with patch.object(plugin, "_get_spool_material", return_value=(2.85, 1.24)):
+            entries = plugin._build_filament_payload({0: 1000.0})
+        assert len(entries) == 1
+        assert entries[0]["spool_id"] == 17
+        assert entries[0]["filament_used_mm"] == 1000.0
+        # 1000mm of 2.85mm/1.24 g/cm3 filament ~= 7.91g (was ~2.98g under the
+        # old hardcoded-1.75mm assumption).
+        assert entries[0]["filament_used_grams"] == 7.91
+
+    def test_different_spools_get_their_own_material(self):
+        plugin = _make_plugin()
+        plugin._open_new_segments({0: 0.0, 1: 0.0}, {0: 17, 1: 26})
+
+        def fake_material(spool_id):
+            return (2.85, 1.24) if spool_id == 17 else (1.75, 1.24)
+
+        with patch.object(plugin, "_get_spool_material", side_effect=fake_material):
+            entries = plugin._build_filament_payload({0: 1000.0, 1: 1000.0})
+        by_tool = {e["tool_index"]: e for e in entries}
+        assert by_tool[0]["filament_used_grams"] != by_tool[1]["filament_used_grams"]
+
+
+class TestPatchFilamentUsage(unittest.TestCase):
+    def test_uses_spools_real_diameter_and_density(self):
+        plugin = _make_plugin(url="http://moment:5000")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        with patch.object(plugin, "_get_spool_material", return_value=(2.85, 1.24)), \
+             patch("octoprint_the_moment.requests.post", return_value=mock_resp) as mock_post:
+            plugin._patch_filament_usage(
+                "http://moment:5000", "", 42, 0, 17, 1000.0
+            )
+        _, kwargs = mock_post.call_args
+        assert kwargs["json"]["filament_used_grams"] == 7.91
 
 
 if __name__ == "__main__":
